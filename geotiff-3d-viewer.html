@@ -62,7 +62,7 @@
     <div class="info-row"><span class="info-label">Размер (px):</span><span class="info-val" id="metaSize">—</span></div>
     <div class="info-row"><span class="info-label">Каналы / Битность:</span><span class="info-val" id="metaBands">—</span></div>
     <div class="info-row"><span class="info-label">Проекция:</span><span class="info-val" id="metaProj">—</span></div>
-    <div class="info-row"><span class="info-label">Скорость (LOD):</span><span class="info-val" id="metaTime">—</span></div>
+    <div class="info-row"><span class="info-label">Загрузка:</span><span class="info-val" id="metaTime">—</span></div>
 
     <!-- Настройки для мультиспектра -->
     <div class="controls-block" id="multiControls">
@@ -132,14 +132,22 @@
       document.getElementById("toggle3dBtn").textContent = "Построить объёмный 3D-рельеф";
       statusEl.textContent = "3D-сетка удалена. Отображается 2D-карта высот.";
     } else {
-      await build3dTerrainMesh(activeTiffState);
+      try {
+        await build3dTerrainMesh(activeTiffState);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "Ошибка 3D-рельефа: " + err.message;
+      }
     }
   });
 
-  // 2. Автоматический классификатор типов GeoTIFF (5 классов от простого к сложному)
+  // 2. Single-band 16-bit+ rasters are treated as elevation candidates; RGB is never meshed.
   function classifyGeoTiff(samples, bits, sampleFormat) {
-    if (samples === 1 && (sampleFormat === 3 || bits === 32)) {
-      return { id: "DEM", label: "Класс 5: Рельеф (DEM / Float32)" };
+    if (samples === 1) {
+      if (sampleFormat === 3 || bits >= 16) {
+        return { id: "DEM", label: `Одноканальный растр (возможен рельеф, ${bits}-bit)` };
+      }
+      return { id: "GRAYSCALE", label: `Одноканальный растр (${bits}-bit)` };
     }
     if (samples >= 5) {
       return { id: "MULTISPECTRAL", label: `Класс 4: Мультиспектр (${samples} кан.)` };
@@ -153,44 +161,79 @@
     return { id: "4CH_8BIT", label: "Класс 1: Стандартный RGBA (8-bit)" };
   }
 
-  // 3. Пересчёт координат углов снимка в WGS84 (широта/долгота для Cesium)
+  // 3. Validate georeferencing and calculate the WGS84 coverage used by Cesium.
   function getWgs84Bounds(image) {
     const bbox = image.getBoundingBox();
+    if (!bbox || bbox.length < 4 || !bbox.slice(0, 4).every(Number.isFinite) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) {
+      throw new Error("У TIFF отсутствует корректная геопривязка (границы растра не заданы).");
+    }
+
     const geoKeys = image.getGeoKeys() || {};
-    let projStr = "EPSG:4326";
+    let sourceProjection = null;
+    let projectionError = null;
 
     try {
       if (Object.keys(geoKeys).length > 0) {
         const projObj = geokeysToProj4.toProj4(geoKeys);
-        if (projObj && projObj.proj4) {
-          projStr = projObj.proj4;
+        if (projObj && typeof projObj.proj4 === "string" && projObj.proj4) {
+          sourceProjection = projObj.proj4;
         }
       }
     } catch (e) {
-      console.warn("GeoKeys не распознаны автоматически, проверяем диапазон координат:", e);
+      projectionError = e;
     }
 
-    const isDegrees = Math.abs(bbox[0]) <= 180 && Math.abs(bbox[1]) <= 90;
-    let sw, ne;
-    if (isDegrees) {
-      sw = [bbox[0], bbox[1]];
-      ne = [bbox[2], bbox[3]];
-      projStr = "WGS84 (EPSG:4326)";
-    } else {
-      sw = proj4(projStr, "EPSG:4326", [bbox[0], bbox[1]]);
-      ne = proj4(projStr, "EPSG:4326", [bbox[2], bbox[3]]);
+    const hasProjectedCrs = Boolean(geoKeys.ProjectedCSTypeGeoKey);
+    const hasGeographicCrs = Boolean(geoKeys.GeographicTypeGeoKey);
+    if (!sourceProjection && !hasProjectedCrs && !hasGeographicCrs &&
+        Math.abs(bbox[0]) <= 180 && Math.abs(bbox[2]) <= 180 &&
+        Math.abs(bbox[1]) <= 90 && Math.abs(bbox[3]) <= 90) {
+      sourceProjection = "EPSG:4326";
+    }
+    if (!sourceProjection) {
+      if (projectionError) console.warn("Не удалось прочитать проекцию GeoTIFF:", projectionError);
+      throw new Error("Не удалось определить проекцию TIFF. Проверьте GeoKeys и геопривязку файла.");
     }
 
+    let corners;
+    try {
+      corners = [
+        [bbox[0], bbox[1]], [bbox[0], bbox[3]],
+        [bbox[2], bbox[1]], [bbox[2], bbox[3]]
+      ].map(point => sourceProjection === "EPSG:4326"
+        ? point
+        : proj4(sourceProjection, "EPSG:4326", point));
+    } catch (e) {
+      throw new Error("Не удалось преобразовать координаты TIFF в WGS84: " + e.message);
+    }
+    if (corners.some(point => !point || !Number.isFinite(point[0]) || !Number.isFinite(point[1]))) {
+      throw new Error("Геопривязка TIFF преобразовалась в некорректные координаты.");
+    }
+
+    const west = Math.min(...corners.map(point => point[0]));
+    const east = Math.max(...corners.map(point => point[0]));
+    const south = Math.min(...corners.map(point => point[1]));
+    const north = Math.max(...corners.map(point => point[1]));
+    if (west < -180 || east > 180 || south < -90 || north > 90 || west >= east || south >= north) {
+      throw new Error("Границы TIFF вне допустимого диапазона WGS84 или имеют нулевой размер.");
+    }
+
+    const rectangle = Cesium.Rectangle.fromDegrees(west, south, east, north);
+    if (!rectangle || !Number.isFinite(rectangle.east) || !Number.isFinite(rectangle.north)) {
+      throw new Error("Cesium не смог создать область отображения из геопривязки TIFF.");
+    }
     return {
-      west: sw[0], south: sw[1], east: ne[0], north: ne[1],
-      rectangle: Cesium.Rectangle.fromDegrees(sw[0], sw[1], ne[0], ne[1]),
-      projLabel: geoKeys.ProjectedCSTypeGeoKey ? `EPSG:${geoKeys.ProjectedCSTypeGeoKey}` : projStr.slice(0, 26)
+      west, south, east, north, rectangle, sourceProjection,
+      sourceBounds: { minX: bbox[0], minY: bbox[1], maxX: bbox[2], maxY: bbox[3] },
+      projLabel: geoKeys.ProjectedCSTypeGeoKey
+        ? `EPSG:${geoKeys.ProjectedCSTypeGeoKey}`
+        : sourceProjection === "EPSG:4326" ? "WGS84 (EPSG:4326)" : sourceProjection.slice(0, 26)
     };
   }
 
-  // 4. Преобразование растровых данных в картинку (Canvas) с учётом типа GeoTIFF
-  async function renderToCanvas(image, targetWidth, targetHeight, tifType, noDataVal) {
-    const rasters = await image.readRasters({ width: targetWidth, height: targetHeight });
+  // 4. Convert one requested source window to an image; full-resolution pixels are never read at once.
+  async function renderToCanvas(image, targetWidth, targetHeight, tifType, noDataVal, window) {
+    const rasters = await image.readRasters({ window, width: targetWidth, height: targetHeight });
     const canvas = document.createElement("canvas");
     canvas.width = targetWidth;
     canvas.height = targetHeight;
@@ -203,14 +246,25 @@
       let min = Infinity, max = -Infinity;
       for (let i = 0; i < arr.length; i++) {
         const v = arr[i];
-        if (v === noDataVal || Number.isNaN(v) || v < -10000) continue;
+        if (v === noDataVal || !Number.isFinite(v) || v < -10000) continue;
         if (v < min) min = v;
         if (v > max) max = v;
       }
       return min === Infinity ? [0, 1] : [min, max];
     }
 
-    if (tifType.id === "4CH_8BIT") {
+    if (tifType.id === "GRAYSCALE") {
+      const band = rasters[0];
+      const [min, max] = tifType.bits > 8 ? getMinMax(band) : [0, 255];
+      for (let i = 0; i < totalPixels; i++) {
+        const idx = i * 4;
+        if (band[i] === noDataVal) { data[idx + 3] = 0; continue; }
+        const value = ((band[i] - min) / (max - min || 1)) * 255;
+        data[idx] = data[idx + 1] = data[idx + 2] = value;
+        data[idx + 3] = 255;
+      }
+    }
+    else if (tifType.id === "4CH_8BIT") {
       const r = rasters[0], g = rasters[1] || r, b = rasters[2] || r, a = rasters[3];
       for (let i = 0; i < totalPixels; i++) {
         const idx = i * 4;
@@ -294,52 +348,90 @@
     }
 
     ctx.putImageData(imgData, 0, 0);
-    return canvas.toDataURL("image/png");
+    return canvas;
   }
 
-  // 5. Прогрессивный конвейер рендеринга (LOD: сначала быстро 512px, затем HD 4096px)
+  // 5. Cesium requests only visible map tiles; each request reads only its matching TIFF window.
   async function runProgressiveRender(state) {
-    const { image, origW, origH, tifType, noDataVal, bounds, tStart } = state;
+    const { image, tifType, noDataVal, bounds } = state;
+    const tileSize = 256;
+    const tilingScheme = new Cesium.GeographicTilingScheme({
+      rectangle: bounds.rectangle,
+      numberOfLevelZeroTilesX: 1,
+      numberOfLevelZeroTilesY: 1
+    });
+    const provider = {
+      ready: true,
+      readyPromise: Promise.resolve(true),
+      rectangle: bounds.rectangle,
+      tilingScheme,
+      tileWidth: tileSize,
+      tileHeight: tileSize,
+      minimumLevel: 0,
+      maximumLevel: 22,
+      credit: undefined,
+      hasAlphaChannel: true,
+      requestImage: async (x, y, level, request) => {
+        if (request && request.cancelled) return undefined;
+        const tileRectangle = tilingScheme.tileXYToRectangle(x, y, level);
+        const lonLatCorners = [
+          [Cesium.Math.toDegrees(tileRectangle.west), Cesium.Math.toDegrees(tileRectangle.south)],
+          [Cesium.Math.toDegrees(tileRectangle.west), Cesium.Math.toDegrees(tileRectangle.north)],
+          [Cesium.Math.toDegrees(tileRectangle.east), Cesium.Math.toDegrees(tileRectangle.south)],
+          [Cesium.Math.toDegrees(tileRectangle.east), Cesium.Math.toDegrees(tileRectangle.north)]
+        ];
+        let sourceCorners;
+        try {
+          sourceCorners = lonLatCorners.map(point => bounds.sourceProjection === "EPSG:4326"
+            ? point
+            : proj4("EPSG:4326", bounds.sourceProjection, point));
+        } catch (err) {
+          statusEl.textContent = "Ошибка координат фрагмента: " + err.message;
+          throw new Error("Не удалось вычислить фрагмент TIFF: " + err.message);
+        }
+        if (sourceCorners.some(point => !point || !Number.isFinite(point[0]) || !Number.isFinite(point[1]))) {
+          const err = new Error("Проекция вернула некорректные координаты фрагмента.");
+          statusEl.textContent = "Ошибка координат фрагмента: " + err.message;
+          throw err;
+        }
 
-    statusEl.textContent = "Этап 1/2: Быстрый рендер превью...";
-    const scaleLow = Math.min(1, 512 / Math.max(origW, origH));
-    const lowW = Math.round(origW * scaleLow);
-    const lowH = Math.round(origH * scaleLow);
-    const lowUrl = await renderToCanvas(image, lowW, lowH, tifType, noDataVal);
+        const source = bounds.sourceBounds;
+        const tileMinX = Math.max(source.minX, Math.min(...sourceCorners.map(point => point[0])));
+        const tileMaxX = Math.min(source.maxX, Math.max(...sourceCorners.map(point => point[0])));
+        const tileMinY = Math.max(source.minY, Math.min(...sourceCorners.map(point => point[1])));
+        const tileMaxY = Math.min(source.maxY, Math.max(...sourceCorners.map(point => point[1])));
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = tileSize;
+        if (tileMinX >= tileMaxX || tileMinY >= tileMaxY) return canvas;
 
+        const left = Math.max(0, Math.floor((tileMinX - source.minX) / (source.maxX - source.minX) * state.origW));
+        const right = Math.min(state.origW, Math.ceil((tileMaxX - source.minX) / (source.maxX - source.minX) * state.origW));
+        const top = Math.max(0, Math.floor((source.maxY - tileMaxY) / (source.maxY - source.minY) * state.origH));
+        const bottom = Math.min(state.origH, Math.ceil((source.maxY - tileMinY) / (source.maxY - source.minY) * state.origH));
+        if (left >= right || top >= bottom) return canvas;
+
+        const window = [left, top, right, bottom];
+        try {
+          return await renderToCanvas(image, tileSize, tileSize, tifType, noDataVal, window);
+        } catch (err) {
+          statusEl.textContent = "Ошибка чтения фрагмента: " + err.message;
+          throw err;
+        }
+      }
+    };
     if (currentLayer) viewer.imageryLayers.remove(currentLayer);
-    currentLayer = viewer.imageryLayers.addImageryProvider(
-      new Cesium.SingleTileImageryProvider({ url: lowUrl, rectangle: bounds.rectangle, tileWidth: lowW, tileHeight: lowH })
-    );
-
-    const t1 = performance.now();
-    document.getElementById("metaTime").textContent = `Превью: ${Math.round(t1 - tStart)} мс`;
-
-    if (Math.max(origW, origH) > 512) {
-      statusEl.textContent = "Этап 2/2: Повышение детализации (HD)...";
-      await new Promise(r => setTimeout(r, 40));
-
-      const scaleHigh = Math.min(1, 4096 / Math.max(origW, origH));
-      const highW = Math.round(origW * scaleHigh);
-      const highH = Math.round(origH * scaleHigh);
-      const highUrl = await renderToCanvas(image, highW, highH, tifType, noDataVal);
-
-      const hdLayer = viewer.imageryLayers.addImageryProvider(
-        new Cesium.SingleTileImageryProvider({ url: highUrl, rectangle: bounds.rectangle, tileWidth: highW, tileHeight: highH })
-      );
-      viewer.imageryLayers.remove(currentLayer);
-      currentLayer = hdLayer;
-
-      const t2 = performance.now();
-      document.getElementById("metaTime").textContent = `Превью: ${Math.round(t1 - tStart)} мс | HD: ${Math.round(t2 - tStart)} мс`;
-    }
-    statusEl.textContent = "Готово! Отрисовано в высоком качестве.";
+    currentLayer = viewer.imageryLayers.addImageryProvider(provider);
+    document.getElementById("metaTime").textContent = "Фрагменты загружаются по мере просмотра";
+    statusEl.textContent = "Карта готова. Участки TIFF будут читаться по мере просмотра и приближения.";
   }
 
   // 6. Построение объёмного 3D-рельефа (Mesh) для файлов DEM из папки elevation
   async function build3dTerrainMesh(state) {
     statusEl.textContent = "Генерация 3D-сетки рельефа...";
     const { image, bounds, noDataVal } = state;
+    if (!bounds || !bounds.rectangle || !Number.isFinite(bounds.rectangle.east)) {
+      throw new Error("Для 3D-рельефа нужна корректная геопривязка TIFF.");
+    }
     const gridW = 128, gridH = 128;
     const rasters = await image.readRasters({ width: gridW, height: gridH });
     const heights = rasters[0];
@@ -348,7 +440,7 @@
     const indices = [];
     let minH = Infinity;
     for (let i = 0; i < heights.length; i++) {
-      if (heights[i] !== noDataVal && heights[i] > -10000 && heights[i] < minH) minH = heights[i];
+      if (Number.isFinite(heights[i]) && heights[i] !== noDataVal && heights[i] > -10000 && heights[i] < minH) minH = heights[i];
     }
     if (minH === Infinity) minH = 0;
 
@@ -357,7 +449,7 @@
       for (let x = 0; x < gridW; x++) {
         const lon = bounds.west + (x / (gridW - 1)) * (bounds.east - bounds.west);
         let h = heights[y * gridW + x];
-        if (h === noDataVal || Number.isNaN(h) || h < -10000) h = minH;
+        if (!Number.isFinite(h) || h === noDataVal || h < -10000) h = minH;
         const elev = (h - minH) * 1.5 + 15;
         positions.push(Cesium.Cartesian3.fromDegrees(lon, lat, elev));
       }
@@ -425,9 +517,11 @@
       const bits = Array.isArray(bitsArr) ? bitsArr[0] : bitsArr;
       const sampleFormatArr = image.fileDirectory.SampleFormat;
       const sampleFormat = sampleFormatArr ? (Array.isArray(sampleFormatArr) ? sampleFormatArr[0] : sampleFormatArr) : 1;
-      const noDataVal = image.getGDALNoData();
+      const noDataRaw = image.getGDALNoData();
+      const noDataVal = noDataRaw === null || noDataRaw === undefined ? null : Number(noDataRaw);
 
       const tifType = classifyGeoTiff(samples, bits, sampleFormat);
+      tifType.bits = bits;
       const bounds = getWgs84Bounds(image);
 
       activeTiffState = { image, origW, origH, tifType, noDataVal, bounds, tStart };
@@ -441,6 +535,10 @@
 
       document.getElementById("multiControls").style.display = tifType.id === "MULTISPECTRAL" ? "block" : "none";
       document.getElementById("demControls").style.display = tifType.id === "DEM" ? "block" : "none";
+      if (tifType.id === "DEM") {
+        document.querySelector("#demControls label").textContent =
+          "Один канал может быть DEM, но GeoTIFF не всегда хранит тип данных:";
+      }
 
       await runProgressiveRender(activeTiffState);
       viewer.camera.flyTo({ destination: bounds.rectangle, duration: 1.2 });
