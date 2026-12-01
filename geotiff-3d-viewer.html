@@ -231,9 +231,109 @@
     };
   }
 
-  // 4. Convert one requested source window to an image; full-resolution pixels are never read at once.
-  async function renderToCanvas(image, targetWidth, targetHeight, tifType, noDataVal, window) {
-    const rasters = await image.readRasters({ window, width: targetWidth, height: targetHeight });
+  // 4. Keep one accumulating color range per band and reuse raw tile reads on recolor.
+  function getRasterRange(arr, noDataVal) {
+    let min = Infinity, max = -Infinity;
+    for (let i = 0; i < arr.length; i++) {
+      const value = arr[i];
+      if (value === noDataVal || !Number.isFinite(value)) continue;
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+    return { min, max };
+  }
+
+  function getColorBandIndices(state) {
+    const type = state.tifType.id;
+    if (type === "GRAYSCALE") return state.tifType.bits > 8 ? [0] : [];
+    if (type === "DEM" || type === "2CH_16BIT") return [0];
+    if (type === "4CH_16BIT") return [0, 1, 2];
+    if (type === "MULTISPECTRAL") {
+      const mode = document.getElementById("bandMode").value;
+      if (mode === "NDVI") return [];
+      return mode === "FALSE" ? [3, 2, 1] : [0, 1, 2];
+    }
+    return [];
+  }
+
+  function updateColorScaleLabel(state) {
+    const indices = getColorBandIndices(state);
+    if (!indices.length) return;
+    const ranges = indices.map(index => {
+      const range = state.colorRanges[index];
+      if (!range) return `Канал ${index + 1}: ...`;
+      const min = Number(range.min.toPrecision(5));
+      const max = Number(range.max.toPrecision(5));
+      return indices.length === 1 ? `${min}–${max}` : `Канал ${index + 1}: ${min}–${max}`;
+    });
+    document.getElementById("metaTime").textContent = `Общая шкала: ${ranges.join(" | ")}`;
+  }
+
+  function updateColorRanges(state, rasters) {
+    let changed = false;
+    for (const bandIndex of getColorBandIndices(state)) {
+      const band = rasters[bandIndex] || rasters[0];
+      if (!band) continue;
+      const range = getRasterRange(band, state.noDataVal);
+      if (range.min === Infinity) continue;
+      const current = state.colorRanges[bandIndex] || { min: Infinity, max: -Infinity };
+      if (range.min < current.min || range.max > current.max) {
+        state.colorRanges[bandIndex] = {
+          min: Math.min(current.min, range.min),
+          max: Math.max(current.max, range.max)
+        };
+        changed = true;
+      }
+    }
+    if (changed) updateColorScaleLabel(state);
+    return changed;
+  }
+
+  async function readTileRasters(state, key, window, tileSize) {
+    const cache = state.tileRasterCache;
+    const cached = cache.get(key);
+    if (cached) {
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached.rasters;
+    }
+
+    const pending = state.pendingTileReads.get(key);
+    if (pending) return pending;
+
+    const readPromise = state.image.readRasters({
+      window,
+      width: tileSize,
+      height: tileSize
+    }).then(rasters => {
+      const byteLength = rasters.reduce((total, band) => total + (band.byteLength || band.length * 4), 0);
+      const cacheLimit = 64 * 1024 * 1024;
+      if (byteLength <= cacheLimit) {
+        while (state.tileRasterCacheBytes + byteLength > cacheLimit && cache.size) {
+          const oldestKey = cache.keys().next().value;
+          state.tileRasterCacheBytes -= cache.get(oldestKey).byteLength;
+          cache.delete(oldestKey);
+        }
+        cache.set(key, { rasters, byteLength });
+        state.tileRasterCacheBytes += byteLength;
+      }
+      return rasters;
+    }).finally(() => state.pendingTileReads.delete(key));
+    state.pendingTileReads.set(key, readPromise);
+    return readPromise;
+  }
+
+  function scheduleColorScaleRefresh(state) {
+    clearTimeout(state.colorScaleRefreshTimer);
+    state.colorScaleRefreshTimer = setTimeout(() => {
+      state.colorScaleRefreshTimer = null;
+      if (activeTiffState === state) runProgressiveRender(state);
+    }, 250);
+  }
+
+  // 5. Convert a tile with the same accumulated ranges used by every other tile.
+  function renderToCanvas(rasters, targetWidth, targetHeight, state) {
+    const { tifType, noDataVal, colorRanges } = state;
     const canvas = document.createElement("canvas");
     canvas.width = targetWidth;
     canvas.height = targetHeight;
@@ -242,20 +342,16 @@
     const data = imgData.data;
     const totalPixels = targetWidth * targetHeight;
 
-    function getMinMax(arr) {
-      let min = Infinity, max = -Infinity;
-      for (let i = 0; i < arr.length; i++) {
-        const v = arr[i];
-        if (v === noDataVal || !Number.isFinite(v) || v < -10000) continue;
-        if (v < min) min = v;
-        if (v > max) max = v;
-      }
-      return min === Infinity ? [0, 1] : [min, max];
+    function getMinMax(arr, bandIndex) {
+      const sharedRange = colorRanges[bandIndex];
+      if (sharedRange && sharedRange.min !== Infinity) return [sharedRange.min, sharedRange.max];
+      const range = getRasterRange(arr, noDataVal);
+      return range.min === Infinity ? [0, 1] : [range.min, range.max];
     }
 
     if (tifType.id === "GRAYSCALE") {
       const band = rasters[0];
-      const [min, max] = tifType.bits > 8 ? getMinMax(band) : [0, 255];
+      const [min, max] = tifType.bits > 8 ? getMinMax(band, 0) : [0, 255];
       for (let i = 0; i < totalPixels; i++) {
         const idx = i * 4;
         if (band[i] === noDataVal) { data[idx + 3] = 0; continue; }
@@ -276,9 +372,9 @@
     } 
     else if (tifType.id === "4CH_16BIT") {
       const b0 = rasters[0], b1 = rasters[1] || b0, b2 = rasters[2] || b0, a = rasters[3];
-      const [min0, max0] = getMinMax(b0);
-      const [min1, max1] = getMinMax(b1);
-      const [min2, max2] = getMinMax(b2);
+      const [min0, max0] = getMinMax(b0, 0);
+      const [min1, max1] = getMinMax(b1, 1);
+      const [min2, max2] = getMinMax(b2, 2);
       for (let i = 0; i < totalPixels; i++) {
         const idx = i * 4;
         if (b0[i] === noDataVal) { data[idx + 3] = 0; continue; }
@@ -290,7 +386,7 @@
     } 
     else if (tifType.id === "2CH_16BIT") {
       const b0 = rasters[0], a = rasters[1];
-      const [min0, max0] = getMinMax(b0);
+      const [min0, max0] = getMinMax(b0, 0);
       for (let i = 0; i < totalPixels; i++) {
         const idx = i * 4;
         const val = ((b0[i] - min0) / (max0 - min0 || 1)) * 255;
@@ -319,9 +415,9 @@
         const c0 = rasters[bIdx[0]] || rasters[0];
         const c1 = rasters[bIdx[1]] || rasters[0];
         const c2 = rasters[bIdx[2]] || rasters[0];
-        const [min0, max0] = getMinMax(c0);
-        const [min1, max1] = getMinMax(c1);
-        const [min2, max2] = getMinMax(c2);
+        const [min0, max0] = getMinMax(c0, bIdx[0]);
+        const [min1, max1] = getMinMax(c1, bIdx[1]);
+        const [min2, max2] = getMinMax(c2, bIdx[2]);
         for (let i = 0; i < totalPixels; i++) {
           const idx = i * 4;
           if (c0[i] === noDataVal) { data[idx + 3] = 0; continue; }
@@ -334,7 +430,7 @@
     } 
     else if (tifType.id === "DEM") {
       const hBand = rasters[0];
-      const [minH, maxH] = getMinMax(hBand);
+      const [minH, maxH] = getMinMax(hBand, 0);
       for (let i = 0; i < totalPixels; i++) {
         const idx = i * 4;
         const h = hBand[i];
@@ -351,7 +447,7 @@
     return canvas;
   }
 
-  // 5. Cesium requests only visible map tiles; each request reads only its matching TIFF window.
+  // 6. Cesium requests visible tiles; new ranges debounce a layer refresh to recolor loaded tiles.
   async function runProgressiveRender(state) {
     const { image, tifType, noDataVal, bounds } = state;
     const tileSize = 256;
@@ -412,7 +508,11 @@
 
         const window = [left, top, right, bottom];
         try {
-          return await renderToCanvas(image, tileSize, tileSize, tifType, noDataVal, window);
+          const key = `${level}/${x}/${y}`;
+          const rasters = await readTileRasters(state, key, window, tileSize);
+          if (request && request.cancelled) return undefined;
+          if (updateColorRanges(state, rasters)) scheduleColorScaleRefresh(state);
+          return renderToCanvas(rasters, tileSize, tileSize, state);
         } catch (err) {
           statusEl.textContent = "Ошибка чтения фрагмента: " + err.message;
           throw err;
@@ -421,11 +521,15 @@
     };
     if (currentLayer) viewer.imageryLayers.remove(currentLayer);
     currentLayer = viewer.imageryLayers.addImageryProvider(provider);
-    document.getElementById("metaTime").textContent = "Фрагменты загружаются по мере просмотра";
-    statusEl.textContent = "Карта готова. Участки TIFF будут читаться по мере просмотра и приближения.";
+    if (getColorBandIndices(state).some(index => state.colorRanges[index])) {
+      updateColorScaleLabel(state);
+    } else {
+      document.getElementById("metaTime").textContent = "Чанки читаются при просмотре; шкала общая";
+    }
+    statusEl.textContent = "Карта готова. Общая цветовая шкала уточняется по загруженным чанкам.";
   }
 
-  // 6. Построение объёмного 3D-рельефа (Mesh) для файлов DEM из папки elevation
+  // 7. Построение объёмного 3D-рельефа (Mesh) для файлов DEM
   async function build3dTerrainMesh(state) {
     statusEl.textContent = "Генерация 3D-сетки рельефа...";
     const { image, bounds, noDataVal } = state;
@@ -495,7 +599,7 @@
     statusEl.textContent = "3D-рельеф построен! Зажмите Ctrl + мышь для наклона камеры.";
   }
 
-  // 7. Главная точка входа при загрузке файла
+  // 8. Главная точка входа при загрузке файла
   async function handleFile(file) {
     const tStart = performance.now();
     statusEl.textContent = "Анализ заголовков GeoTIFF...";
@@ -524,7 +628,14 @@
       tifType.bits = bits;
       const bounds = getWgs84Bounds(image);
 
-      activeTiffState = { image, origW, origH, tifType, noDataVal, bounds, tStart };
+      activeTiffState = {
+        image, origW, origH, tifType, noDataVal, bounds, tStart,
+        colorRanges: [],
+        tileRasterCache: new Map(),
+        tileRasterCacheBytes: 0,
+        pendingTileReads: new Map(),
+        colorScaleRefreshTimer: null
+      };
 
       document.getElementById("infoBox").style.display = "block";
       document.getElementById("tifClassBadge").textContent = tifType.label;
