@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>GeoTIFF 3D Viewer — CesiumJS</title>
+  <!-- Подключение CesiumJS -->
+  <script src="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Cesium.js"></script>
+  <link href="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
+  <!-- Подключение GeoTIFF.js, Proj4 и конвертера GeoKeys -->
+  <script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.11.0/proj4.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/geotiff-geokeys-to-proj4@2024.4.13/main-dist-iife.js"></script>
+
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    html, body, #cesiumContainer { width: 100%; height: 100%; overflow: hidden; background: #0b0f19; }
+
+    #ui-panel {
+      position: absolute; top: 16px; left: 16px; z-index: 10;
+      width: 350px; background: rgba(18, 24, 38, 0.92); backdrop-filter: blur(8px);
+      color: #f1f5f9; border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 12px; padding: 16px; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+    }
+    h2 { font-size: 16px; margin-bottom: 10px; color: #38bdf8; }
+    .drop-zone {
+      border: 2px dashed #475569; border-radius: 8px; padding: 18px 12px;
+      text-align: center; cursor: pointer; transition: 0.2s; font-size: 13px; color: #94a3b8;
+    }
+    .drop-zone:hover, .drop-zone.dragover { border-color: #38bdf8; background: rgba(56, 189, 248, 0.1); color: #fff; }
+    input[type="file"] { display: none; }
+
+    .info-box { margin-top: 14px; font-size: 12.5px; line-height: 1.5; background: rgba(0,0,0,0.3); padding: 10px; border-radius: 8px; display: none; }
+    .info-row { display: flex; justify-content: space-between; margin-bottom: 4px; border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 3px; }
+    .info-label { color: #94a3b8; }
+    .info-val { font-weight: 600; color: #e2e8f0; text-align: right; max-width: 195px; word-break: break-word; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 700; background: #0284c7; color: #fff; margin-bottom: 8px; }
+    
+    .controls-block { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.15); display: none; }
+    .controls-block label { display: block; font-size: 11.5px; color: #94a3b8; margin-bottom: 4px; }
+    select, button {
+      width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid #334155;
+      background: #1e293b; color: #fff; font-size: 12.5px; cursor: pointer; margin-bottom: 6px;
+    }
+    button { background: #0284c7; border: none; font-weight: 600; transition: 0.2s; }
+    button:hover { background: #0369a1; }
+    #status { margin-top: 10px; font-size: 12px; color: #fbbf24; font-weight: 500; }
+  </style>
+</head>
+<body>
+
+<div id="ui-panel">
+  <h2>GeoTIFF 3D Визуализатор</h2>
+  <label class="drop-zone" id="dropZone">
+    Перетащите <b>.tif / .tiff</b> сюда<br>или нажмите для выбора файла
+    <input type="file" id="fileInput" accept=".tif,.tiff" />
+  </label>
+  <div id="status">Ожидание файла...</div>
+
+  <div class="info-box" id="infoBox">
+    <div class="badge" id="tifClassBadge">Тип не определён</div>
+    <div class="info-row"><span class="info-label">Файл:</span><span class="info-val" id="metaName">—</span></div>
+    <div class="info-row"><span class="info-label">Размер (px):</span><span class="info-val" id="metaSize">—</span></div>
+    <div class="info-row"><span class="info-label">Каналы / Битность:</span><span class="info-val" id="metaBands">—</span></div>
+    <div class="info-row"><span class="info-label">Проекция:</span><span class="info-val" id="metaProj">—</span></div>
+    <div class="info-row"><span class="info-label">Скорость (LOD):</span><span class="info-val" id="metaTime">—</span></div>
+
+    <!-- Настройки для мультиспектра -->
+    <div class="controls-block" id="multiControls">
+      <label>Режим синтеза каналов:</label>
+      <select id="bandMode">
+        <option value="RGB">Естественные цвета (Каналы 1-2-3)</option>
+        <option value="FALSE">Псевдоцвета (Каналы 4-3-2)</option>
+        <option value="NDVI">Индекс растительности NDVI</option>
+      </select>
+    </div>
+
+    <!-- Настройки для рельефа (DEM) -->
+    <div class="controls-block" id="demControls">
+      <label>Режим отображения высот:</label>
+      <button id="toggle3dBtn">Построить объёмный 3D-рельеф</button>
+    </div>
+  </div>
+</div>
+
+<div id="cesiumContainer"></div>
+
+<script>
+  // 1. Инициализация 3D-глобуса CesiumJS без Ion-токена (на тайлах OpenStreetMap)
+  const viewer = new Cesium.Viewer("cesiumContainer", {
+    baseLayer: new Cesium.ImageryLayer(new Cesium.OpenStreetMapImageryProvider({
+      url: "https://tile.openstreetmap.org/"
+    })),
+    baseLayerPicker: false,
+    geocoder: false,
+    timeline: false,
+    animation: false,
+    infoBox: false,
+    selectionIndicator: false
+  });
+
+  // Глобальное состояние текущего загруженного файла
+  let currentLayer = null;
+  let current3dEntity = null;
+  let activeTiffState = null;
+
+  // Настройка событий Drag & Drop и выбора файла
+  const dropZone = document.getElementById("dropZone");
+  const fileInput = document.getElementById("fileInput");
+  const statusEl = document.getElementById("status");
+
+  dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("dragover"); });
+  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("dragover"));
+  dropZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropZone.classList.remove("dragover");
+    if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener("change", (e) => {
+    if (e.target.files.length) handleFile(e.target.files[0]);
+  });
+
+  // Обработчики переключателей для Мультиспектра и 3D-рельефа
+  document.getElementById("bandMode").addEventListener("change", () => {
+    if (activeTiffState) runProgressiveRender(activeTiffState);
+  });
+
+  document.getElementById("toggle3dBtn").addEventListener("click", async () => {
+    if (!activeTiffState) return;
+    if (current3dEntity) {
+      viewer.scene.primitives.remove(current3dEntity);
+      current3dEntity = null;
+      document.getElementById("toggle3dBtn").textContent = "Построить объёмный 3D-рельеф";
+      statusEl.textContent = "3D-сетка удалена. Отображается 2D-карта высот.";
+    } else {
+      await build3dTerrainMesh(activeTiffState);
+    }
+  });
+
+  // 2. Автоматический классификатор типов GeoTIFF (5 классов от простого к сложному)
+  function classifyGeoTiff(samples, bits, sampleFormat) {
+    if (samples === 1 && (sampleFormat === 3 || bits === 32)) {
+      return { id: "DEM", label: "Класс 5: Рельеф (DEM / Float32)" };
+    }
+    if (samples >= 5) {
+      return { id: "MULTISPECTRAL", label: `Класс 4: Мультиспектр (${samples} кан.)` };
+    }
+    if (samples === 2) {
+      return { id: "2CH_16BIT", label: `Класс 3: 2-канальный растр (${bits}-bit)` };
+    }
+    if (samples >= 3 && bits === 16) {
+      return { id: "4CH_16BIT", label: `Класс 2: Цветной 16-bit (${samples} кан.)` };
+    }
+    return { id: "4CH_8BIT", label: "Класс 1: Стандартный RGBA (8-bit)" };
+  }
+
+  // 3. Пересчёт координат углов снимка в WGS84 (широта/долгота для Cesium)
+  function getWgs84Bounds(image) {
+    const bbox = image.getBoundingBox();
+    const geoKeys = image.getGeoKeys() || {};
+    let projStr = "EPSG:4326";
+
+    try {
+      if (Object.keys(geoKeys).length > 0) {
+        const projObj = geokeysToProj4.toProj4(geoKeys);
+        if (projObj && projObj.proj4) {
+          projStr = projObj.proj4;
+        }
+      }
+    } catch (e) {
+      console.warn("GeoKeys не распознаны автоматически, проверяем диапазон координат:", e);
+    }
+
+    const isDegrees = Math.abs(bbox[0]) <= 180 && Math.abs(bbox[1]) <= 90;
+    let sw, ne;
+    if (isDegrees) {
+      sw = [bbox[0], bbox[1]];
+      ne = [bbox[2], bbox[3]];
+      projStr = "WGS84 (EPSG:4326)";
+    } else {
+      sw = proj4(projStr, "EPSG:4326", [bbox[0], bbox[1]]);
+      ne = proj4(projStr, "EPSG:4326", [bbox[2], bbox[3]]);
+    }
+
+    return {
+      west: sw[0], south: sw[1], east: ne[0], north: ne[1],
+      rectangle: Cesium.Rectangle.fromDegrees(sw[0], sw[1], ne[0], ne[1]),
+      projLabel: geoKeys.ProjectedCSTypeGeoKey ? `EPSG:${geoKeys.ProjectedCSTypeGeoKey}` : projStr.slice(0, 26)
+    };
+  }
+
+  // 4. Преобразование растровых данных в картинку (Canvas) с учётом типа GeoTIFF
+  async function renderToCanvas(image, targetWidth, targetHeight, tifType, noDataVal) {
+    const rasters = await image.readRasters({ width: targetWidth, height: targetHeight });
+    const canvas = document.createElement("canvas");
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext("2d");
+    const imgData = ctx.createImageData(targetWidth, targetHeight);
+    const data = imgData.data;
+    const totalPixels = targetWidth * targetHeight;
+
+    function getMinMax(arr) {
+      let min = Infinity, max = -Infinity;
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (v === noDataVal || Number.isNaN(v) || v < -10000) continue;
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      return min === Infinity ? [0, 1] : [min, max];
+    }
+
+    if (tifType.id === "4CH_8BIT") {
+      const r = rasters[0], g = rasters[1] || r, b = rasters[2] || r, a = rasters[3];
+      for (let i = 0; i < totalPixels; i++) {
+        const idx = i * 4;
+        data[idx] = r[i];
+        data[idx + 1] = g[i];
+        data[idx + 2] = b[i];
+        data[idx + 3] = a ? a[i] : (r[i] === noDataVal ? 0 : 255);
+      }
+    } 
+    else if (tifType.id === "4CH_16BIT") {
+      const b0 = rasters[0], b1 = rasters[1] || b0, b2 = rasters[2] || b0, a = rasters[3];
+      const [min0, max0] = getMinMax(b0);
+      const [min1, max1] = getMinMax(b1);
+      const [min2, max2] = getMinMax(b2);
+      for (let i = 0; i < totalPixels; i++) {
+        const idx = i * 4;
+        if (b0[i] === noDataVal) { data[idx + 3] = 0; continue; }
+        data[idx]     = ((b0[i] - min0) / (max0 - min0 || 1)) * 255;
+        data[idx + 1] = ((b1[i] - min1) / (max1 - min1 || 1)) * 255;
+        data[idx + 2] = ((b2[i] - min2) / (max2 - min2 || 1)) * 255;
+        data[idx + 3] = a ? (a[i] > 0 ? 255 : 0) : 255;
+      }
+    } 
+    else if (tifType.id === "2CH_16BIT") {
+      const b0 = rasters[0], a = rasters[1];
+      const [min0, max0] = getMinMax(b0);
+      for (let i = 0; i < totalPixels; i++) {
+        const idx = i * 4;
+        const val = ((b0[i] - min0) / (max0 - min0 || 1)) * 255;
+        data[idx] = data[idx + 1] = data[idx + 2] = val;
+        data[idx + 3] = a ? (a[i] > 0 ? 255 : 0) : 255;
+      }
+    } 
+    else if (tifType.id === "MULTISPECTRAL") {
+      const mode = document.getElementById("bandMode").value;
+      if (mode === "NDVI") {
+        const redBand = rasters[2] || rasters[0];
+        const nirBand = rasters[4] || rasters[rasters.length - 1];
+        for (let i = 0; i < totalPixels; i++) {
+          const idx = i * 4;
+          const rVal = redBand[i], nVal = nirBand[i];
+          if (rVal === noDataVal || (rVal === 0 && nVal === 0)) { data[idx + 3] = 0; continue; }
+          const ndvi = (nVal - rVal) / (nVal + rVal || 1);
+          const t = Math.max(0, Math.min(1, (ndvi + 0.2) / 1.0));
+          data[idx]     = Math.round(255 * Math.min(1, 2 * (1 - t)));
+          data[idx + 1] = Math.round(255 * Math.min(1, 2 * t));
+          data[idx + 2] = 30;
+          data[idx + 3] = 255;
+        }
+      } else {
+        const bIdx = mode === "FALSE" ? [3, 2, 1] : [0, 1, 2];
+        const c0 = rasters[bIdx[0]] || rasters[0];
+        const c1 = rasters[bIdx[1]] || rasters[0];
+        const c2 = rasters[bIdx[2]] || rasters[0];
+        const [min0, max0] = getMinMax(c0);
+        const [min1, max1] = getMinMax(c1);
+        const [min2, max2] = getMinMax(c2);
+        for (let i = 0; i < totalPixels; i++) {
+          const idx = i * 4;
+          if (c0[i] === noDataVal) { data[idx + 3] = 0; continue; }
+          data[idx]     = ((c0[i] - min0) / (max0 - min0 || 1)) * 255;
+          data[idx + 1] = ((c1[i] - min1) / (max1 - min1 || 1)) * 255;
+          data[idx + 2] = ((c2[i] - min2) / (max2 - min2 || 1)) * 255;
+          data[idx + 3] = 255;
+        }
+      }
+    } 
+    else if (tifType.id === "DEM") {
+      const hBand = rasters[0];
+      const [minH, maxH] = getMinMax(hBand);
+      for (let i = 0; i < totalPixels; i++) {
+        const idx = i * 4;
+        const h = hBand[i];
+        if (h === noDataVal || Number.isNaN(h) || h < -10000) { data[idx + 3] = 0; continue; }
+        const t = Math.max(0, Math.min(1, (h - minH) / (maxH - minH || 1)));
+        data[idx]     = Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4 * t - 3))));
+        data[idx + 1] = Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4 * t - 2))));
+        data[idx + 2] = Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4 * t - 1))));
+        data[idx + 3] = 230;
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return canvas.toDataURL("image/png");
+  }
+
+  // 5. Прогрессивный конвейер рендеринга (LOD: сначала быстро 512px, затем HD 4096px)
+  async function runProgressiveRender(state) {
+    const { image, origW, origH, tifType, noDataVal, bounds, tStart } = state;
+
+    statusEl.textContent = "Этап 1/2: Быстрый рендер превью...";
+    const scaleLow = Math.min(1, 512 / Math.max(origW, origH));
+    const lowW = Math.round(origW * scaleLow);
+    const lowH = Math.round(origH * scaleLow);
+    const lowUrl = await renderToCanvas(image, lowW, lowH, tifType, noDataVal);
+
+    if (currentLayer) viewer.imageryLayers.remove(currentLayer);
+    currentLayer = viewer.imageryLayers.addImageryProvider(
+      new Cesium.SingleTileImageryProvider({ url: lowUrl, rectangle: bounds.rectangle, tileWidth: lowW, tileHeight: lowH })
+    );
+
+    const t1 = performance.now();
+    document.getElementById("metaTime").textContent = `Превью: ${Math.round(t1 - tStart)} мс`;
+
+    if (Math.max(origW, origH) > 512) {
+      statusEl.textContent = "Этап 2/2: Повышение детализации (HD)...";
+      await new Promise(r => setTimeout(r, 40));
+
+      const scaleHigh = Math.min(1, 4096 / Math.max(origW, origH));
+      const highW = Math.round(origW * scaleHigh);
+      const highH = Math.round(origH * scaleHigh);
+      const highUrl = await renderToCanvas(image, highW, highH, tifType, noDataVal);
+
+      const hdLayer = viewer.imageryLayers.addImageryProvider(
+        new Cesium.SingleTileImageryProvider({ url: highUrl, rectangle: bounds.rectangle, tileWidth: highW, tileHeight: highH })
+      );
+      viewer.imageryLayers.remove(currentLayer);
+      currentLayer = hdLayer;
+
+      const t2 = performance.now();
+      document.getElementById("metaTime").textContent = `Превью: ${Math.round(t1 - tStart)} мс | HD: ${Math.round(t2 - tStart)} мс`;
+    }
+    statusEl.textContent = "Готово! Отрисовано в высоком качестве.";
+  }
+
+  // 6. Построение объёмного 3D-рельефа (Mesh) для файлов DEM из папки elevation
+  async function build3dTerrainMesh(state) {
+    statusEl.textContent = "Генерация 3D-сетки рельефа...";
+    const { image, bounds, noDataVal } = state;
+    const gridW = 128, gridH = 128;
+    const rasters = await image.readRasters({ width: gridW, height: gridH });
+    const heights = rasters[0];
+
+    const positions = [];
+    const indices = [];
+    let minH = Infinity;
+    for (let i = 0; i < heights.length; i++) {
+      if (heights[i] !== noDataVal && heights[i] > -10000 && heights[i] < minH) minH = heights[i];
+    }
+    if (minH === Infinity) minH = 0;
+
+    for (let y = 0; y < gridH; y++) {
+      const lat = bounds.north - (y / (gridH - 1)) * (bounds.north - bounds.south);
+      for (let x = 0; x < gridW; x++) {
+        const lon = bounds.west + (x / (gridW - 1)) * (bounds.east - bounds.west);
+        let h = heights[y * gridW + x];
+        if (h === noDataVal || Number.isNaN(h) || h < -10000) h = minH;
+        const elev = (h - minH) * 1.5 + 15;
+        positions.push(Cesium.Cartesian3.fromDegrees(lon, lat, elev));
+      }
+    }
+
+    for (let y = 0; y < gridH - 1; y++) {
+      for (let x = 0; x < gridW - 1; x++) {
+        const i0 = y * gridW + x;
+        const i1 = i0 + 1;
+        const i2 = (y + 1) * gridW + x;
+        const i3 = i2 + 1;
+        indices.push(i0, i2, i1, i1, i2, i3);
+      }
+    }
+
+    const geometry = new Cesium.Geometry({
+      attributes: {
+        position: new Cesium.GeometryAttribute({
+          componentDatatype: Cesium.ComponentDatatype.DOUBLE,
+          componentsPerAttribute: 3,
+          values: Cesium.Cartesian3.packArray(positions)
+        })
+      },
+      indices: new Uint32Array(indices),
+      primitiveType: Cesium.PrimitiveType.TRIANGLES,
+      boundingSphere: Cesium.BoundingSphere.fromPoints(positions)
+    });
+
+    const instance = new Cesium.GeometryInstance({
+      geometry: Cesium.GeometryPipeline.computeNormal(geometry),
+      attributes: {
+        color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.CYAN.withAlpha(0.75))
+      }
+    });
+
+    if (current3dEntity) viewer.scene.primitives.remove(current3dEntity);
+    current3dEntity = viewer.scene.primitives.add(new Cesium.Primitive({
+      geometryInstances: instance,
+      appearance: new Cesium.PerInstanceColorAppearance({ flat: false, translucent: true })
+    }));
+
+    document.getElementById("toggle3dBtn").textContent = "Скрыть 3D-рельеф";
+    statusEl.textContent = "3D-рельеф построен! Зажмите Ctrl + мышь для наклона камеры.";
+  }
+
+  // 7. Главная точка входа при загрузке файла
+  async function handleFile(file) {
+    const tStart = performance.now();
+    statusEl.textContent = "Анализ заголовков GeoTIFF...";
+
+    if (current3dEntity) {
+      viewer.scene.primitives.remove(current3dEntity);
+      current3dEntity = null;
+      document.getElementById("toggle3dBtn").textContent = "Построить объёмный 3D-рельеф";
+    }
+
+    try {
+      const tiff = await GeoTIFF.fromBlob(file);
+      const image = await tiff.getImage();
+
+      const origW = image.getWidth();
+      const origH = image.getHeight();
+      const samples = image.getSamplesPerPixel();
+      const bitsArr = image.getBitsPerSample();
+      const bits = Array.isArray(bitsArr) ? bitsArr[0] : bitsArr;
+      const sampleFormatArr = image.fileDirectory.SampleFormat;
+      const sampleFormat = sampleFormatArr ? (Array.isArray(sampleFormatArr) ? sampleFormatArr[0] : sampleFormatArr) : 1;
+      const noDataVal = image.getGDALNoData();
+
+      const tifType = classifyGeoTiff(samples, bits, sampleFormat);
+      const bounds = getWgs84Bounds(image);
+
+      activeTiffState = { image, origW, origH, tifType, noDataVal, bounds, tStart };
+
+      document.getElementById("infoBox").style.display = "block";
+      document.getElementById("tifClassBadge").textContent = tifType.label;
+      document.getElementById("metaName").textContent = file.name;
+      document.getElementById("metaSize").textContent = `${origW} × ${origH}`;
+      document.getElementById("metaBands").textContent = `${samples} кан. / ${bits}-bit`;
+      document.getElementById("metaProj").textContent = bounds.projLabel;
+
+      document.getElementById("multiControls").style.display = tifType.id === "MULTISPECTRAL" ? "block" : "none";
+      document.getElementById("demControls").style.display = tifType.id === "DEM" ? "block" : "none";
+
+      await runProgressiveRender(activeTiffState);
+      viewer.camera.flyTo({ destination: bounds.rectangle, duration: 1.2 });
+
+    } catch (err) {
+      console.error(err);
+      statusEl.textContent = "Ошибка: " + err.message;
+    }
+  }
+</script>
+</body>
+</html>
